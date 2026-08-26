@@ -107,6 +107,10 @@ class RayParams:
             through a Prometheus endpoint.
         no_monitor: If True, the ray autoscaler monitor for this cluster
             will not be started.
+        no_raylet: If True, no raylet is started on this node. Only valid on
+            the head node: the head node then runs the cluster-level services
+            (GCS, autoscaler monitor, dashboard, log monitor) only, and no
+            tasks or actors can be scheduled on it.
         _system_config: Configuration for overriding RayConfig
             defaults. Used to set system configuration and for experimental Ray
             core feature flags.
@@ -179,6 +183,7 @@ class RayParams:
         metrics_export_port: Optional[int] = None,
         tracing_startup_hook=None,
         no_monitor: Optional[bool] = False,
+        no_raylet: bool = False,
         env_vars: Optional[Dict[str, str]] = None,
         session_name: Optional[str] = None,
         webui: Optional[str] = None,
@@ -234,6 +239,7 @@ class RayParams:
         self.metrics_export_port = metrics_export_port
         self.tracing_startup_hook = tracing_startup_hook
         self.no_monitor = no_monitor
+        self.no_raylet = no_raylet
         self.ray_debugger_external = ray_debugger_external
         self.env_vars = env_vars
         self.session_name = session_name

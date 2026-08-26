@@ -611,6 +611,15 @@ KV_NAMESPACE_HEALTHCHECK = b"healthcheck"
 KV_NAMESPACE_JOB = b"job"
 KV_NAMESPACE_CLUSTER = b"cluster"
 KV_HEAD_NODE_ID_KEY = b"head_node_id"
+# The head node's temp and session directories, published by the head node
+# itself under KV_NAMESPACE_SESSION. Worker nodes normally read these from the
+# head node's entry in the GCS node table, but a head node started without a
+# raylet never registers there, so the internal KV is the only source.
+KV_HEAD_TEMP_DIR_KEY = b"head_temp_dir"
+KV_HEAD_SESSION_DIR_KEY = b"head_session_dir"
+# "1" if the head node runs without a raylet, "0" otherwise. Also published by
+# the head node under KV_NAMESPACE_SESSION.
+KV_HEAD_NO_RAYLET_KEY = b"head_no_raylet"
 # TODO: Set package for runtime env
 # We need to update ray client for this since runtime env use ray client
 # This might introduce some compatibility issues so leave it here for now.

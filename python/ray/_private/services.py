@@ -580,6 +580,14 @@ def get_node_to_connect_for_driver(
         if not filtered_node_to_connect_infos:
             time.sleep(1)
 
+    if not possible_node_ids:
+        raise RuntimeError(
+            "No raylet is running on this machine, so a driver cannot connect "
+            "to the cluster from here. Run the driver on a node that runs a "
+            "raylet, or submit it as a job. (A head node started with "
+            "`--no-raylet` runs no raylet.)"
+        )
+
     if not filtered_node_to_connect_infos:
         attrs = [node_ip_address, node_name, temp_dir]
         attrs_str = ", ".join(f"{attr}" for attr in attrs if attr is not None)

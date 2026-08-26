@@ -43,7 +43,7 @@ from ray.dashboard.modules.node.datacenter import DataOrganizer, DataSource
 from ray.dashboard.modules.reporter.reporter_models import StatsPayload
 from ray.dashboard.subprocesses.module import SubprocessModule
 from ray.dashboard.subprocesses.routes import SubprocessRouteTable as routes
-from ray.dashboard.utils import async_loop_forever
+from ray.dashboard.utils import async_loop_forever, head_node_runs_without_raylet
 
 logger = logging.getLogger(__name__)
 
@@ -312,14 +312,17 @@ class NodeHead(SubprocessModule):
                     and (time.time() - self._module_start_time)
                     > node_consts.RAY_DASHBOARD_HEAD_NODE_REGISTRATION_TIMEOUT
                 ):
-                    logger.warning(
-                        "Head node is not registered even after "
-                        f"{node_consts.RAY_DASHBOARD_HEAD_NODE_REGISTRATION_TIMEOUT} seconds. "
-                        "The API server might not work correctly. Please "
-                        "report a Github issue. Internal states :"
-                        f"{self.get_internal_states()}"
-                    )
                     warning_shown = True
+                    if not await head_node_runs_without_raylet(
+                        self.gcs_client, timeout=GCS_RPC_TIMEOUT_SECONDS
+                    ):
+                        logger.warning(
+                            "Head node is not registered even after "
+                            f"{node_consts.RAY_DASHBOARD_HEAD_NODE_REGISTRATION_TIMEOUT} seconds. "
+                            "The API server might not work correctly. Please "
+                            "report a Github issue. Internal states :"
+                            f"{self.get_internal_states()}"
+                        )
 
     async def get_nodes_logical_resources(self) -> dict:
 

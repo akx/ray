@@ -279,12 +279,13 @@ class Cluster:
                 )
                 self.worker_nodes.add(node)
 
-            if wait:
+            if wait and not node.no_raylet:
                 # Wait for the node to appear in the client table. We do this
                 # so that the nodes appears in the client table in the order
                 # that the corresponding calls to add_node were made. We do
                 # this because in the tests we assume that the driver is
                 # connected to the first node that is added.
+                # A node without a raylet never appears in the client table.
                 self._wait_for_node(node)
 
         return node
@@ -373,7 +374,10 @@ class Cluster:
         while time.time() - start_time < timeout:
             live_clients = self.global_state._live_node_ids()
 
-            expected = len(self.list_all_nodes())
+            # Nodes without a raylet don't register in the client table.
+            expected = len(
+                [node for node in self.list_all_nodes() if not node.no_raylet]
+            )
             if len(live_clients) == expected:
                 logger.debug("All nodes registered as expected.")
                 return

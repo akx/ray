@@ -71,6 +71,26 @@ additional system processes running on it like GCS.
   Due to the heavy networking load (and the GCS and dashboard processes), we
   recommend setting the quantity of logical CPU resources to 0 on the head node
   to avoid scheduling additional tasks on it.
+* If the head node is under heavy load even with 0 logical CPUs, start it with
+  ``ray start --head --no-raylet``. The head node then runs only the
+  cluster-level services (GCS, autoscaler monitor, dashboard, log monitor) and
+  no raylet, which also removes the raylet's own overhead (its object store,
+  its agents, and its heartbeats to the GCS) from the head node. Unlike
+  ``{"CPU": 0}``, this makes it impossible to schedule anything on the head
+  node, including tasks and actors that request no resources.
+
+  The head node is not part of the cluster's node table in this mode, so:
+
+  * Drivers cannot run on the head node: run them on a node that runs a raylet,
+    or submit them as :ref:`jobs <jobs-overview>`, which then run on a worker
+    node. The Ray Client server is not started either.
+  * The Serve, Train, and Data dashboard pages, which connect to the cluster as
+    a driver from the head node, are unavailable.
+  * The GCS exports no metrics of its own, because it reports them through a
+    metrics agent, which is started by the raylet.
+  * The v2 autoscaler doesn't scale the cluster, because it waits for the head
+    node to become a running Ray node first. Only use ``--no-raylet`` with a
+    statically sized cluster or the v1 autoscaler.
 
 For long-running clusters, head node memory usage can steadily increase over time.
 See :ref:`head-node-memory-management` for detailed information on causes and mitigation strategies.

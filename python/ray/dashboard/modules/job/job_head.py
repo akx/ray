@@ -4,6 +4,7 @@ import enum
 import json
 import logging
 import os
+import random
 import time
 import traceback
 from datetime import datetime
@@ -57,7 +58,7 @@ from ray.dashboard.runtime_env_redaction import (
 from ray.dashboard.subprocesses.module import SubprocessModule
 from ray.dashboard.subprocesses.routes import SubprocessRouteTable as routes
 from ray.dashboard.subprocesses.utils import ResponseType
-from ray.dashboard.utils import get_head_node_id
+from ray.dashboard.utils import get_head_node_id, head_node_runs_without_raylet
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -274,33 +275,69 @@ class JobHead(SubprocessModule):
         Raises:
             TimeoutError: If the operation times out.
         """
-        return await self._get_head_node_agent(timeout_s)
+        return await self._get_target_agent(timeout_s)
 
-    async def _get_head_node_agent_once(self) -> JobAgentSubmissionClient:
+    async def _get_target_agent_once(self) -> JobAgentSubmissionClient:
         head_node_id_hex = await get_head_node_id(self.gcs_client)
 
         if not head_node_id_hex:
+            # The head node id is persisted when the head node registers in the
+            # GCS node table, which a head node running without a raylet never
+            # does. It runs no job agent either, so fall back to the agent of an
+            # arbitrary node. Otherwise the head node just hasn't registered
+            # yet, and the caller retries.
+            if await head_node_runs_without_raylet(
+                self.gcs_client, timeout=GCS_RPC_TIMEOUT_SECONDS
+            ):
+                return await self._get_any_node_agent_once()
+
             raise Exception("Head node id has not yet been persisted in GCS")
 
         head_node_id = NodeID.from_hex(head_node_id_hex)
 
-        if head_node_id not in self._agents:
-            ip, http_port, _ = await self._fetch_agent_info(head_node_id)
+        return await self._get_node_agent(head_node_id)
+
+    async def _get_any_node_agent_once(self) -> JobAgentSubmissionClient:
+        """Retrieves an HTTP client for the `JobAgent` of an arbitrary node.
+
+        Agent addresses are removed from the internal KV when their node dies,
+        so the picked node is one that was alive recently.
+        """
+        keys = await self.gcs_client.async_internal_kv_keys(
+            DASHBOARD_AGENT_ADDR_NODE_ID_PREFIX.encode(),
+            namespace=KV_NAMESPACE_DASHBOARD,
+            timeout=GCS_RPC_TIMEOUT_SECONDS,
+        )
+        if not keys:
+            raise Exception(
+                "No job agent is registered in the cluster. Jobs can only be "
+                "submitted to a cluster with at least one node running a raylet."
+            )
+        node_id_hex = random.choice(keys).decode()[
+            len(DASHBOARD_AGENT_ADDR_NODE_ID_PREFIX) :
+        ]
+
+        return await self._get_node_agent(NodeID.from_hex(node_id_hex))
+
+    async def _get_node_agent(self, node_id: NodeID) -> JobAgentSubmissionClient:
+        if node_id not in self._agents:
+            ip, http_port, _ = await self._fetch_agent_info(node_id)
             agent_http_address = f"http://{build_address(ip, http_port)}"
-            self._agents[head_node_id] = JobAgentSubmissionClient(agent_http_address)
+            self._agents[node_id] = JobAgentSubmissionClient(agent_http_address)
 
-        return self._agents[head_node_id]
+        return self._agents[node_id]
 
-    async def _get_head_node_agent(self, timeout_s: float) -> JobAgentSubmissionClient:
-        """Retrieves HTTP client for `JobAgent` running on the Head node. If the head
-        node does not have an agent, it will retry every
-        `TRY_TO_GET_AGENT_INFO_INTERVAL_SECONDS` seconds indefinitely.
+    async def _get_target_agent(self, timeout_s: float) -> JobAgentSubmissionClient:
+        """Retrieves HTTP client for the `JobAgent` running on the head node, or on
+        an arbitrary node if the head node runs no agent. If no agent is available,
+        it will retry every `TRY_TO_GET_AGENT_INFO_INTERVAL_SECONDS` seconds
+        indefinitely.
 
         Args:
             timeout_s: The timeout for the operation.
 
         Returns:
-            A `JobAgentSubmissionClient` for interacting with jobs via the head node's agent process.
+            A `JobAgentSubmissionClient` for interacting with jobs via an agent process.
 
         Raises:
             TimeoutError: If the operation times out.
@@ -309,15 +346,15 @@ class JobHead(SubprocessModule):
         exception = None
         while time.time() < timeout_point:
             try:
-                return await self._get_head_node_agent_once()
+                return await self._get_target_agent_once()
             except Exception as e:
                 exception = e
                 logger.exception(
-                    f"Failed to get head node agent, retrying in {TRY_TO_GET_AGENT_INFO_INTERVAL_SECONDS} seconds..."
+                    f"Failed to get job agent, retrying in {TRY_TO_GET_AGENT_INFO_INTERVAL_SECONDS} seconds..."
                 )
                 await asyncio.sleep(TRY_TO_GET_AGENT_INFO_INTERVAL_SECONDS)
         raise TimeoutError(
-            f"Failed to get head node agent within {timeout_s} seconds. The last exception is {exception}"
+            f"Failed to get job agent within {timeout_s} seconds. The last exception is {exception}"
         )
 
     async def _fetch_agent_info(self, target_node_id: NodeID) -> Tuple[str, int, int]:

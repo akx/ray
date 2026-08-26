@@ -698,6 +698,16 @@ Windows powershell users need additional escaping:
     help="If True, the ray autoscaler monitor for this cluster will not be started.",
 )
 @click.option(
+    "--no-raylet",
+    is_flag=True,
+    default=False,
+    help="If set, no raylet is started on this node, so that it only runs the "
+    "cluster-level services (GCS, autoscaler monitor, dashboard, log monitor). "
+    "No task or actor can be scheduled on the node and no driver can connect to "
+    "it, which keeps the load of a large cluster's head node down. Can only be "
+    "used together with --head.",
+)
+@click.option(
     "--tracing-startup-hook",
     type=str,
     hidden=True,
@@ -833,6 +843,7 @@ def start(
     enable_object_reconstruction,
     metrics_export_port,
     no_monitor,
+    no_raylet,
     tracing_startup_hook,
     ray_debugger_external,
     disable_usage_stats,
@@ -952,6 +963,7 @@ def start(
         enable_object_reconstruction=enable_object_reconstruction,
         metrics_export_port=metrics_export_port,
         no_monitor=no_monitor,
+        no_raylet=no_raylet,
         tracing_startup_hook=tracing_startup_hook,
         ray_debugger_external=ray_debugger_external,
         include_log_monitor=include_log_monitor,
@@ -1100,20 +1112,40 @@ def start(
                 )
 
             cli_logger.newline()
-            cli_logger.print("To connect to this Ray cluster:")
-            with cli_logger.indented():
-                cli_logger.print("{} ray", cf.magenta("import"))
+            if no_raylet:
                 cli_logger.print(
-                    "ray{}init({})",
-                    cf.magenta("."),
-                    (
-                        "_node_ip_address{}{}".format(
-                            cf.magenta("="), cf.yellow("'" + node_ip_address + "'")
-                        )
-                        if include_node_ip_address
-                        else ""
-                    ),
+                    "This node runs no raylet ({}): no task or actor can be "
+                    "scheduled on it, and no driver can connect to the cluster "
+                    "from it.",
+                    cf.bold("--no-raylet"),
                 )
+                cli_logger.newline()
+                cli_logger.print(
+                    "To connect to this Ray cluster from a node that runs a raylet:"
+                )
+                with cli_logger.indented():
+                    cli_logger.print("{} ray", cf.magenta("import"))
+                    cli_logger.print(
+                        "ray{}init(address{}{})",
+                        cf.magenta("."),
+                        cf.magenta("="),
+                        cf.yellow("'" + bootstrap_address + "'"),
+                    )
+            else:
+                cli_logger.print("To connect to this Ray cluster:")
+                with cli_logger.indented():
+                    cli_logger.print("{} ray", cf.magenta("import"))
+                    cli_logger.print(
+                        "ray{}init({})",
+                        cf.magenta("."),
+                        (
+                            "_node_ip_address{}{}".format(
+                                cf.magenta("="), cf.yellow("'" + node_ip_address + "'")
+                            )
+                            if include_node_ip_address
+                            else ""
+                        ),
+                    )
 
             if dashboard_url:
                 cli_logger.newline()
@@ -1194,6 +1226,9 @@ def start(
             "--port": port,
             "--redis-shard-ports": redis_shard_ports,
             "--include-dashboard": include_dashboard,
+            # `--no-raylet` is a boolean flag, so only a true value was passed
+            # explicitly.
+            "--no-raylet": True if no_raylet else None,
         }
         for flag, val in head_only_flags.items():
             if val is None:

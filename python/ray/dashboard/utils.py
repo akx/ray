@@ -795,3 +795,25 @@ async def get_head_node_id(gcs_client: GcsClient, timeout: int = 30) -> Optional
     if head_node_id_hex_bytes is None:
         return None
     return head_node_id_hex_bytes.decode()
+
+
+async def head_node_runs_without_raylet(
+    gcs_client: GcsClient, timeout: int = 30
+) -> bool:
+    """Whether the head node was started without a raylet.
+
+    Such a head node never registers in the GCS node table and runs none of the
+    processes the raylet starts, like the job agent, by design. Returns False if
+    the flag can't be read, which is how a cluster with a raylet on its head
+    node behaves anyway.
+    """
+    try:
+        value = await gcs_client.async_internal_kv_get(
+            ray_constants.KV_HEAD_NO_RAYLET_KEY,
+            namespace=ray_constants.KV_NAMESPACE_SESSION,
+            timeout=timeout,
+        )
+    except Exception:
+        logger.exception("Failed to read whether the head node runs a raylet.")
+        return False
+    return value == b"1"

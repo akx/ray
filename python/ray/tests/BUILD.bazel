@@ -399,6 +399,7 @@ py_test_module_list(
     size = "medium",
     files = [
         "test_multi_node_3.py",
+        "test_no_raylet_head_node.py",
         "test_object_manager.py",
         "test_resource_demand_scheduler.py",
         "test_stress.py",

@@ -172,6 +172,23 @@ class Node:
         self._ray_params = ray_params
         self._config = ray_params._system_config or {}
 
+        # A head node started with `no_raylet` runs the cluster-level services
+        # (GCS, autoscaler monitor, dashboard, log monitor) only. It has no
+        # raylet and no object store, so it never registers in the GCS node
+        # table, no task or actor can be scheduled on it, and no driver can
+        # connect to it.
+        self._no_raylet = bool(ray_params.no_raylet)
+        if self._no_raylet:
+            if not head:
+                raise ValueError("no_raylet can only be set on the head node.")
+            if self.resource_isolation_config.is_enabled():
+                # The raylet is what creates the cgroups and moves the system
+                # processes into them.
+                raise ValueError(
+                    "Resource isolation cannot be enabled on a node started "
+                    "without a raylet."
+                )
+
         # Configure log rotation parameters.
         self.max_bytes = int(os.getenv("RAY_ROTATION_MAX_BYTES", LOGGING_ROTATE_BYTES))
         self.backup_count = int(
@@ -277,36 +294,7 @@ class Node:
 
         # Resolve head node directories for defaults
         if not self.head and not connect_only:
-            try:
-                head_node_selector = GetAllNodeInfoRequest.NodeSelector()
-                head_node_selector.is_head_node = True
-
-                node_infos = get_all_node_info_until_retrieved(
-                    self.get_gcs_client(),
-                    timeout_per_retry=ray_constants.GCS_SERVER_REQUEST_TIMEOUT_SECONDS,
-                    node_selectors=[head_node_selector],
-                )
-            except Exception as e:
-                logger.exception(f"Failed to get head node info: {repr(e)}")
-                raise e
-
-            node_info = None
-            for info in node_infos:
-                node_info = info
-                if info.state == GcsNodeInfo.GcsNodeState.ALIVE:
-                    break
-            self._head_temp_dir = getattr(node_info, "temp_dir", None)
-            if self._head_temp_dir is None:
-                raise Exception(
-                    "Head node temp_dir not found in NodeInfo, "
-                    "either GCS or head node's raylet may not have started successfully."
-                )
-            self._head_session_dir = getattr(node_info, "session_dir", None)
-            if self._head_session_dir is None:
-                raise Exception(
-                    "Head node session dir not found in NodeInfo, "
-                    "either GCS or head node's raylet may not have started successfully."
-                )
+            self._head_temp_dir, self._head_session_dir = self._get_head_node_dirs()
 
         # It creates a session_dir.
         self._init_temp(node_to_connect_info)
@@ -333,6 +321,11 @@ class Node:
                 self._ray_params.node_manager_port = (
                     node_to_connect_info.node_manager_port
                 )
+        elif self._no_raylet:
+            # Neither the raylet nor the object store runs on this node, so
+            # there are no sockets to connect to.
+            self._plasma_store_socket_name = None
+            self._raylet_socket_name = None
         else:
             # If the user specified a socket name, use it.
             self._plasma_store_socket_name = self._prepare_socket_file(
@@ -418,6 +411,8 @@ class Node:
         node_info = None
         if not connect_only:
             self.start_ray_processes()
+
+        if not connect_only and not self._no_raylet:
             # Wait for the node info to be available in the GCS so that
             # we know it's started up.
 
@@ -456,13 +451,19 @@ class Node:
         # 1. user is starting a new ray cluster and does not specify the port, components self-bind.
         # 2. user is connecting to an existing ray cluster, no port info is provided.
         # We always update port info from GCS to ensure consistency.
-        self._ray_params.node_manager_port = node_info["node_manager_port"]
-        self._ray_params.runtime_env_agent_port = node_info["runtime_env_agent_port"]
-        self._ray_params.metrics_agent_port = node_info["metrics_agent_port"]
-        self._ray_params.metrics_export_port = node_info["metrics_export_port"]
-        self._ray_params.dashboard_agent_listen_port = node_info[
-            "dashboard_agent_listen_port"
-        ]
+        # There is no node info to read the ports from when this node runs
+        # without a raylet: none of the components owning those ports (the
+        # raylet itself and the agents it starts) run here.
+        if node_info is not None:
+            self._ray_params.node_manager_port = node_info["node_manager_port"]
+            self._ray_params.runtime_env_agent_port = node_info[
+                "runtime_env_agent_port"
+            ]
+            self._ray_params.metrics_agent_port = node_info["metrics_agent_port"]
+            self._ray_params.metrics_export_port = node_info["metrics_export_port"]
+            self._ray_params.dashboard_agent_listen_port = node_info[
+                "dashboard_agent_listen_port"
+            ]
 
         # Makes sure the Node object has valid addresses after setup.
         self.validate_ip_port(self.address)
@@ -755,6 +756,73 @@ class Node:
             timeout_s,
         )
 
+    def _get_head_node_dirs(self) -> Tuple[str, str]:
+        """Get the head node's temp and session directories.
+
+        A worker node defaults its own temp directory to the head node's, and
+        compares the head node's session directory against the object spilling
+        config to decide where to spill.
+
+        The head node publishes both directories to the internal KV at startup;
+        that is the only source when the head node runs without a raylet, since
+        it then has no entry in the GCS node table. Head nodes that don't
+        publish them fall back to the node table.
+        """
+        temp_dir = self._get_head_node_dir_from_kv(ray_constants.KV_HEAD_TEMP_DIR_KEY)
+        session_dir = self._get_head_node_dir_from_kv(
+            ray_constants.KV_HEAD_SESSION_DIR_KEY
+        )
+        if temp_dir is not None and session_dir is not None:
+            return temp_dir, session_dir
+
+        try:
+            head_node_selector = GetAllNodeInfoRequest.NodeSelector()
+            head_node_selector.is_head_node = True
+
+            node_infos = get_all_node_info_until_retrieved(
+                self.get_gcs_client(),
+                timeout_per_retry=ray_constants.GCS_SERVER_REQUEST_TIMEOUT_SECONDS,
+                node_selectors=[head_node_selector],
+            )
+        except Exception as e:
+            logger.exception(f"Failed to get head node info: {repr(e)}")
+            raise e
+
+        node_info = None
+        for info in node_infos:
+            node_info = info
+            if info.state == GcsNodeInfo.GcsNodeState.ALIVE:
+                break
+        temp_dir = getattr(node_info, "temp_dir", None)
+        if temp_dir is None:
+            raise Exception(
+                "Head node temp_dir not found in NodeInfo, "
+                "either GCS or head node's raylet may not have started successfully."
+            )
+        session_dir = getattr(node_info, "session_dir", None)
+        if session_dir is None:
+            raise Exception(
+                "Head node session dir not found in NodeInfo, "
+                "either GCS or head node's raylet may not have started successfully."
+            )
+        return temp_dir, session_dir
+
+    def _get_head_node_dir_from_kv(self, key: bytes) -> Optional[str]:
+        """Read a directory published by the head node from the internal KV.
+
+        Returns None if it isn't there, including when the GCS can't be
+        reached: the caller then falls back to the GCS node table, which
+        retries and reports a useful error if the GCS really is down.
+        """
+        try:
+            value = self.get_gcs_client().internal_kv_get(
+                key, ray_constants.KV_NAMESPACE_SESSION
+            )
+        except Exception as e:
+            logger.warning(f"Failed to read {key} from the internal KV: {repr(e)}")
+            return None
+        return ray._common.utils.decode(value) if value else None
+
     def _init_temp(self, node_to_connect_info: Optional[GcsNodeInfo]):
         # Create a dictionary to store temp file index.
         self._incremental_dict = collections.defaultdict(lambda: 0)
@@ -946,6 +1014,11 @@ class Node:
 
     def is_head(self):
         return self.head
+
+    @property
+    def no_raylet(self):
+        """Whether this node was started without a raylet."""
+        return self._no_raylet
 
     def get_gcs_client(self):
         if self._gcs_client is None:
@@ -1629,6 +1702,31 @@ class Node:
                 f"error connecting to the GCS storage backend."
             )
 
+        # Publish the head node's directories so that worker nodes can pick
+        # their defaults from them. Worker nodes can also read these from the
+        # head node's entry in the GCS node table, but that entry only exists
+        # when the head node runs a raylet.
+        self.get_gcs_client().internal_kv_put(
+            ray_constants.KV_HEAD_TEMP_DIR_KEY,
+            self.temp_dir.encode(),
+            True,
+            ray_constants.KV_NAMESPACE_SESSION,
+        )
+        self.get_gcs_client().internal_kv_put(
+            ray_constants.KV_HEAD_SESSION_DIR_KEY,
+            self._session_dir.encode(),
+            True,
+            ray_constants.KV_NAMESPACE_SESSION,
+        )
+        # Lets other components tell "the head node has no raylet" apart from
+        # "the head node hasn't registered yet".
+        self.get_gcs_client().internal_kv_put(
+            ray_constants.KV_HEAD_NO_RAYLET_KEY,
+            b"1" if self._no_raylet else b"0",
+            True,
+            ray_constants.KV_NAMESPACE_SESSION,
+        )
+
         # Add tracing_startup_hook to redis / internal kv manually
         # since internal kv is not yet initialized.
         if self._ray_params.tracing_startup_hook:
@@ -1651,11 +1749,34 @@ class Node:
         assert self.get_gcs_client() is not None
         self._write_cluster_info_to_kv()
 
+        if self._no_raylet:
+            from ray.autoscaler.v2.utils import is_autoscaler_v2
+
+            if is_autoscaler_v2(
+                fetch_from_server=True, gcs_client=self.get_gcs_client()
+            ):
+                # The v2 autoscaler waits for the head node to appear as a
+                # running Ray node before it launches any worker node, which
+                # never happens without a raylet.
+                logger.warning(
+                    "The v2 autoscaler does not scale a cluster whose head "
+                    "node runs no raylet. Either run the head node with a "
+                    "raylet or size the cluster statically."
+                )
+
         if not self._ray_params.no_monitor:
             self.start_monitor()
 
         if self._ray_params.ray_client_server_port:
-            self.start_ray_client_server()
+            if self._no_raylet:
+                # The Ray Client server joins the cluster as a driver, which
+                # requires a raylet on this node.
+                logger.warning(
+                    "Not starting the Ray Client server because this head node "
+                    "runs without a raylet."
+                )
+            else:
+                self.start_ray_client_server()
 
         if self._ray_params.include_dashboard is None:
             # Default
@@ -1736,6 +1857,16 @@ class Node:
                     f"but got: {repr(e)}"
                 )
 
+        if self._ray_params.include_log_monitor:
+            self.start_log_monitor()
+
+        if self._no_raylet:
+            logger.info(
+                "Not starting a raylet on this node because it was started "
+                "with no_raylet. No task or actor can be scheduled on it."
+            )
+            return
+
         # Make sure we don't call `determine_plasma_store_config` multiple
         # times to avoid printing multiple warnings.
         resource_and_label_spec = self.get_resource_and_label_spec()
@@ -1761,9 +1892,6 @@ class Node:
             fallback_directory=self._fallback_directory,
             huge_pages=self._ray_params.huge_pages,
         )
-
-        if self._ray_params.include_log_monitor:
-            self.start_log_monitor()
 
         self.start_raylet(plasma_directory, fallback_directory, object_store_memory)
 
